@@ -191,7 +191,7 @@ __FILTER_BLOCK__
 //   - 필터(LOG_KEEP_REGEX)를 쓰면 필터를 통과한 줄만 센다.
 //   버려진 줄 수: curl -s localhost:12345/metrics | grep loki_process_dropped_lines
 loki.process "docker_limit" {
-  forward_to = [loki.write.loki.receiver]
+  forward_to = [loki.process.mask.receiver]
   stage.limit {
     rate          = __LOG_RATE__
     burst         = __LOG_BURST__
@@ -300,37 +300,6 @@ loki.process "journal" {
     action              = "drop"
     drop_counter_reason = "audit_noise"
   }
-
-  // 비밀값 마스킹 — 명령줄(cmdaudit)과 audit EXECVE 인자. 보안 로그는 보존 기간이 길어 평문으로 두지 않는다.
-  // stage.replace 는 캡처 그룹 부분만 바꾼다. 그래서 비밀값만 그룹으로 잡고 앞부분은 (?:…) 로 둔다.
-  // 명령 이름까지 가리지 않도록 패턴을 좁게 잡았다 — 모든 -p 를 가리면 find -print 같은 평범한 명령이 망가진다.
-  stage.match {
-    selector = "{identifier=~\"cmdaudit|audit\"}"
-    // key=value 형태: password=, passwd=, secret=, token=, api_key=, access_key= (대소문자 무시)
-    stage.replace {
-      expression = "(?i)(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)=['\"]?([^\\s'\"]+)"
-      replace    = "***"
-    }
-    // --password=값, --password 값
-    stage.replace {
-      expression = "(?i)--password[= ]['\"]?([^\\s'\"]+)"
-      replace    = "***"
-    }
-    // mysql·mariadb·sshpass·smbclient 의 -p값 (붙여 쓰는 형식). audit EXECVE 의 a3="-p…" 형식도 잡는다.
-    stage.replace {
-      expression = "(?:mysql|mariadb|sshpass|smbclient)[^\\n]*?[\\s\"']-p([^\\s'\"]+)"
-      replace    = "***"
-    }
-    // curl -u user:pass 의 pass, Authorization: Bearer/Basic 값
-    stage.replace {
-      expression = "(?i)(?:-u|--user)[= ]['\"]?[^\\s'\":]+:([^\\s'\"]+)"
-      replace    = "***"
-    }
-    stage.replace {
-      expression = "(?i)authorization:?\\s*(?:bearer|basic|token)?\\s*([A-Za-z0-9._~+/=-]{8,})"
-      replace    = "***"
-    }
-  }
 }
 
 // 전송량 상한 — 서비스가 재시작 루프에 빠져 journal 이 폭주하는 경우 대비.
@@ -338,7 +307,7 @@ loki.process "journal" {
 // auditd 의 execve 기록은 명령 하나에 5~6줄이라 배포 스크립트가 돌 때 순간적으로 여기 걸릴 수 있다.
 // 버린 양은 loki_process_dropped_lines_total{reason="rate_limit"} 로 본다.
 loki.process "journal_limit" {
-  forward_to = [loki.write.loki.receiver]
+  forward_to = [loki.process.mask.receiver]
   stage.limit {
     rate  = __LOG_RATE__ * 2
     burst = __LOG_BURST__ * 2
@@ -347,6 +316,10 @@ loki.process "journal_limit" {
 }
 
 // ── 로그 push ──
+// ── 마스킹 (모든 로그의 마지막 단계) ──
+// init 이 compose/mask.alloy 를 아래 자리에 끼워 넣는다. 규칙은 그 파일에만 있다.
+__MASK_BLOCK__
+
 loki.write "loki" {
   endpoint { url = sys.env("LOKI_ENDPOINT") }
   external_labels = { cluster = "poc" }

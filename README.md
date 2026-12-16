@@ -255,12 +255,25 @@ journald 로그에는 `job=systemd-journal`·`instance`·`node` 외에 아래 �
 - `amazon-ssm-agent` 의 CredentialRefresher 안내
 - audit 의 `SERVICE_START`·`SERVICE_STOP`(auditd 룰에서도 제외)과 `PROCTITLE`(16진수 명령줄, EXECVE 와 중복)
 
-### 비밀값 마스킹
+### 마스킹 — 비밀값·개인정보 (`compose/mask.alloy`)
 
-`cmdaudit` 과 audit `EXECVE` 기록은 명령줄 인자가 그대로 남습니다. 보안 로그는 보존 기간이 길어
-`password=`·`--password`·`mysql -p…`·`curl -u user:pass`·`Authorization: Bearer …` 의 값 부분을 `***` 로
-바꿉니다(`config.alloy` "로그 2"). 패턴은 일부러 좁게 잡았습니다 — 모든 `-p` 를 가리면 `find -print`
-같은 평범한 명령이 망가집니다.
+중앙 Grafana 는 ALB 뒤에 로그인만 있고 역할 분리가 없어, 로그인할 수 있는 사람은 Explore·대시보드·MCP 로
+Loki 의 모든 줄을 읽습니다. Loki 에는 조회 시점 마스킹이 없으므로 **저장되기 전, 노드에서** 가립니다.
+journald·컨테이너·파일 로그가 전부 마지막 단계 `loki.process "mask"` 를 지나며, 규칙은 `compose/mask.alloy`
+한 파일에만 있고 `init` 이 두 Alloy 설정의 토큰 자리에 끼워 넣습니다 (두 컨테이너가 같은 규칙을 쓰게 하려고).
+
+| 구분 | 가리는 것 | 남는 모습 |
+|------|-----------|-----------|
+| 비밀값 | `password=`·`secret=`·`token=`·`api_key=`·`access_key=` 류의 값 (`=`·`:`·JSON 모두), `--password`, `mysql -p…`, `curl -u user:pass`, `Authorization: Bearer/Basic`, 세션·CSRF 쿠키 값, JWT, AWS 액세스 키 ID | `password=***` |
+| 이메일 | 로컬 파트 (앞 2글자 제외). 도메인은 조사에 필요해 남긴다 | `ho***@naver.com` |
+| 휴대전화 | `01X-` 뒤 두 묶음 | `010-***-***` |
+| 주민등록번호 | 뒤 7자리 (생년월일은 남김, 월·일 범위 검사로 오탐 차단) | `900101-***` |
+| 카드번호 | 구분자가 있는 16자리의 가운데 8자리 | `4111-***-***-1111` |
+
+가리지 않는 것: **IP 주소**(SSH 무차별 대입·스캔 추적에 필요), 계정 이름, 학번처럼 형식이 정해지지 않은 숫자.
+패턴은 일부러 좁게 잡았습니다 — 모든 `-p` 를 가리면 `find -print` 가, 모든 `@` 를 가리면 systemd 의
+`user@1000.service` 가 망가집니다. 규칙을 바꾸면 `tests/mask-test.sh` 를 돌려 가려져야 할 것과
+가려지면 안 되는 것(유닛 이름·소수·epoch·sshd 줄)을 함께 확인합니다.
 
 ### auditd 룰 (`INSTALL_AUDIT_RULES=1`, 기본 켬)
 
@@ -305,12 +318,15 @@ journalctl _TRANSPORT=audit _AUDIT_TYPE_NAME=EXECVE --since -1h   # 명령 실�
 
 ```
 ├── init                        # 노드 부트스트랩: ./init agent <IP>
+├── tests/
+│   └── mask-test.sh            # 마스킹 규칙 검증 (실제 Alloy 로 샘플을 돌려 비교)
 ├── compose/                    # ★ 실제 배포되는 파일 (여기가 정답)
 │   ├── docker-compose.yml      # Alloy + docker-proxy
 │   ├── config.alloy            # Alloy 수집 설정
 │   ├── docker-proxy.cfg        # Docker API 읽기 전용 프록시 설정 (haproxy)
 │   ├── docker-compose.files.yml  # 파일 로그 컨테이너 (LOG_DIRS 지정 시 override 로 설치)
 │   ├── config-files.alloy      # 파일 로그 수집 설정 (LOG_DIRS 지정 시)
+│   ├── mask.alloy              # 비밀값·개인정보 마스킹 규칙 (init 이 두 Alloy 설정에 끼워 넣음)
 │   ├── alloy-start.sh          # Alloy 기동 래퍼 (파일 로그 첫 읽기 위치 기록)
 │   └── .env.example            # 환경변수 템플릿
 ├── host/                       # 호스트에 설치되는 파일

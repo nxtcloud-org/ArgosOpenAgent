@@ -34,6 +34,10 @@ logging {
 // alloy-start.sh 가 기존 파일의 현재 크기를 위치로 기록해 둔다 — 이유는 그 파일 머리 주석.
 __FILE_LOG_BLOCK__
 
+// ── 마스킹 (모든 로그의 마지막 단계) ──
+// init 이 compose/mask.alloy 를 아래 자리에 끼워 넣는다. 규칙은 그 파일에만 있다.
+__MASK_BLOCK__
+
 // ── 로그 push ──
 loki.write "loki" {
   endpoint { url = sys.env("LOKI_ENDPOINT") }

@@ -164,7 +164,7 @@ HOST_SRC="${HOST_SRC:-$(dirname "$COMPOSE_SRC")/host}"
 
 # 소스 파일이 실제로 있는지 먼저 확인한다. 없는 채로 진행하면
 # 빈 디렉토리에 .env 만 만들어두고 "설치 완료" 라고 말하게 된다.
-for f in docker-compose.yml config.alloy alloy-start.sh docker-proxy.cfg config-files.alloy docker-compose.files.yml; do
+for f in docker-compose.yml config.alloy alloy-start.sh docker-proxy.cfg config-files.alloy docker-compose.files.yml mask.alloy; do
   if [ ! -f "$COMPOSE_SRC/$f" ]; then
     err "소스 파일 없음: $COMPOSE_SRC/$f"
     err "  이 스크립트는 compose/ 의 파일을 복사합니다. 저장소를 통째로 받아서 실행하세요."
@@ -322,6 +322,7 @@ install_files() {
 
   apply_file_logs "$d"
   apply_log_filter "$d"
+  apply_mask "$d"
   apply_rate_limit "$d"
 }
 
@@ -411,7 +412,7 @@ loki.source.file "logvol" {
 }
 
 loki.process "logvol" {
-  forward_to = [loki.write.loki.receiver]
+  forward_to = [loki.process.mask.receiver]
 
   // filename 라벨의 컨테이너 경로(/logsrc/…)를 호스트 경로로
   stage.regex {
@@ -525,6 +526,23 @@ FILTER
   ' "$d/config.alloy" > "$tmp" && mv "$tmp" "$d/config.alloy"
   rm -f "$blockfile"
 
+}
+
+# ─────────── 마스킹 블록 치환 (__MASK_BLOCK__) ───────────
+# compose/mask.alloy 를 config.alloy 와 config-files.alloy 의 __MASK_BLOCK__ 자리에 끼워 넣는다.
+# 규칙이 한 파일에만 있어야 두 컨테이너가 같은 규칙으로 가린다 — 이유는 mask.alloy 머리 주석.
+apply_mask() {
+  local d="$1" f
+  for f in "$d/config.alloy" "$d/config-files.alloy"; do
+    [ -f "$f" ] || continue
+    awk -v bf="$COMPOSE_SRC/mask.alloy" '
+      $0 == "__MASK_BLOCK__" {
+        while ((getline line < bf) > 0) print line
+        close(bf); next
+      }
+      { print }
+    ' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  done
 }
 
 # ─────────── 로그 전송량 상한 치환 (__LOG_RATE__ / __LOG_BURST__) ───────────
