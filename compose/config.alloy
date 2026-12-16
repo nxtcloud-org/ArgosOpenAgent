@@ -66,8 +66,18 @@ discovery.relabel "host" {
 }
 prometheus.scrape "host" {
   targets         = discovery.relabel.host.output
-  forward_to      = [prometheus.remote_write.mimir.receiver]
+  forward_to      = [prometheus.relabel.host.receiver]
   scrape_interval = "15s"
+}
+// systemd 유닛 상태는 유닛마다 5개 상태(active/activating/deactivating/failed/inactive) 시계열이 생긴다
+// (배스천 실측 142개 유닛 → 710개). 대시보드·알림은 active 와 failed 만 쓰므로 나머지는 보내지 않는다.
+prometheus.relabel "host" {
+  forward_to = [prometheus.remote_write.mimir.receiver]
+  rule {
+    source_labels = ["__name__", "state"]
+    regex         = "node_systemd_unit_state;(activating|deactivating|inactive)"
+    action        = "drop"
+  }
 }
 
 // ── 메트릭 2) 컨테이너 (cAdvisor 내장) ──

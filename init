@@ -714,7 +714,8 @@ install_audit_rules() {
       *)                    printf '%s\n' "$line" ;;
     esac
   done < "$src" >> "$tmp"
-  if grep -q '__[A-Z_]*__' "$tmp"; then
+  # 주석(##)에는 토큰 이름이 설명으로 적혀 있으므로 주석을 뺀 줄만 검사한다
+  if grep -v '^[[:space:]]*#' "$tmp" | grep -q '__[A-Z_]*__'; then
     err "auditd 룰에 치환되지 않은 토큰이 남았습니다: $tmp"
     rm -f "$tmp"; return 1
   fi
