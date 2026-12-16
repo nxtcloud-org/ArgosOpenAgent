@@ -36,6 +36,8 @@ services:
       LOKI_ENDPOINT: ${LOKI_ENDPOINT}
       INSTANCE_ID: ${INSTANCE_ID}
       NODE_NAME: ${NODE_NAME}
+      # node_exporter systemd 컬렉터(유닛 상태)가 dbus 로 systemd 에 묻는다 — 아래 /run/dbus 마운트와 짝
+      DBUS_SYSTEM_BUS_ADDRESS: unix:path=/run/dbus/system_bus_socket
     # Alloy UI·디버그(/debug/pprof 등) 포트. 인증이 없어 외부에 열지 않는다 — 이 노드 안에서만 접속.
     # 수집 데이터는 이 포트가 아니라 Alloy 가 중앙으로 push 한다(9009·3100 아웃바운드).
     ports: ["127.0.0.1:12345:12345"]
@@ -48,6 +50,9 @@ services:
       - /sys:/host/sys:ro
       # 메트릭: node_exporter diskstats 의 udev 장치 메타데이터 (없으면 error 로그)
       - /run/udev:/run/udev:ro
+      # 메트릭: node_exporter systemd 컬렉터 — 유닛 상태(실패한 서비스·재시작 횟수)를 dbus 로 조회한다.
+      # 소켓 하나만 넘긴다. 없으면 systemd 컬렉터만 실패하고 다른 메트릭은 정상이다.
+      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro
       # 도커 API 는 소켓을 직접 받지 않고 docker-proxy(읽기 전용)를 거친다 — docker-proxy.cfg 머리 주석
       # 메트릭(cadvisor): node_exporter와 달리 아래는 "기본 경로 그대로" 읽는다.
       # 빠지면 컨테이너 메트릭이 전부 비어 나온다.
