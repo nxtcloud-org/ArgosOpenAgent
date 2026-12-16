@@ -119,6 +119,11 @@ prometheus.scrape "containers" {
 prometheus.exporter.self "alloy" { }
 discovery.relabel "alloy" {
   targets = prometheus.exporter.self.alloy.targets
+  // exporter 대상에는 job="integrations/alloy" 가 미리 붙어 있어 scrape 의 job_name 이 적용되지 않는다(host 와 같은 이유)
+  rule {
+    target_label = "job"
+    replacement  = "alloy"
+  }
   rule {
     target_label = "instance"
     replacement  = sys.env("INSTANCE_ID")

@@ -24,6 +24,10 @@ __AUDIT_TASK_FIX__
 ## systemd 유닛 시작·종료 기록. 30초 타이머(argos-autoheal 등)마다 2건, 노드당 하루 7천 건 이상.
 -a always,exclude -F msgtype=SERVICE_START
 -a always,exclude -F msgtype=SERVICE_STOP
+## runc 가 컨테이너를 띄울 때마다 cgroup 장치 필터로 BPF 프로그램을 적재한다 — 재생성 한 번에 70건(배스천 실측).
+-a always,exclude -F msgtype=BPF
+## 명령줄을 16진수로 한 번 더 남기는 기록. EXECVE 와 내용이 같고 사람이 읽을 수 없다.
+-a always,exclude -F msgtype=PROCTITLE
 
 ## ── 명령 실행 ──
 ## 로그인한 사용자(auid 있음)가 실행한 모든 프로그램. sudo 로 root 가 돼도 auid 는 원래 사용자다.
