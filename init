@@ -33,6 +33,8 @@
 #   NODE_NAME          이 노드 표시 이름      (기본: EC2 Name 태그, 없으면 INSTANCE_ID)
 #   INSTALL_CMD_AUDIT  명령 실행 감사 설치     (기본 1)
 #   INSTALL_AUTOHEAL   unhealthy 자동 재시작   (기본 1, systemd 타이머)
+#   INSTALL_AUDIT_RULES  auditd 룰 설치        (기본 1, host/zz-argos.rules → /etc/audit/rules.d)
+#   AUDIT_EXEC_IGNORE_USERS  명령 실행 기록에서 뺄 계정 (기본 없음, 공백 구분. 예: CI 배포 계정)
 #   COMPOSE_VERSION    compose 플러그인 버전   (기본 v2.32.4)
 #   COMPOSE_SRC        소스 디렉토리          (기본: 이 스크립트 옆의 compose/)
 #   KEEP_ENV           기존 .env 유지          (기본 0, 1이면 덮어쓰지 않음)
@@ -66,6 +68,15 @@ INSTALL_GIT="${INSTALL_GIT:-1}"
 COMPOSE_VERSION="${COMPOSE_VERSION:-v2.32.4}"
 INSTALL_CMD_AUDIT="${INSTALL_CMD_AUDIT:-1}"
 INSTALL_AUTOHEAL="${INSTALL_AUTOHEAL:-1}"
+# ── auditd 룰 (기본 켬) ──
+#   host/zz-argos.rules 를 /etc/audit/rules.d 에 넣고 augenrules --load 로 적용한다(재부팅 없음).
+#   기록은 journald 가 커널 audit 소켓에서 직접 받아 Alloy 의 journald 수집 경로로 중앙에 간다.
+#   cmdaudit 과 달리 셸 변수로 끌 수 없고 비대화형 세션·SSM 세션·스크립트 안의 명령도 남는다.
+#   [주의] AL2023 기본 룰 `-a task,never` 는 syscall 감사를 통째로 끈다. 설치 시 지운다(파일 머리 주석).
+INSTALL_AUDIT_RULES="${INSTALL_AUDIT_RULES:-1}"
+#   명령 실행 기록에서 뺄 계정(공백 구분). CI 배포처럼 자주 들어와 스크립트를 돌리는 계정에 쓴다.
+#   명령 하나에 audit 기록이 5~6건 생기므로 그런 계정은 journald 전송량 상한을 넘길 수 있다.
+AUDIT_EXEC_IGNORE_USERS="${AUDIT_EXEC_IGNORE_USERS:-}"
 HOST_SRC="${HOST_SRC:-}"   # 비우면 compose/ 옆의 host/
 KEEP_ENV="${KEEP_ENV:-0}"
 
@@ -122,6 +133,8 @@ usage() {
   INSTALL_GIT=0         git 설치 건너뛰기
   INSTALL_CMD_AUDIT=0   명령 실행 감사 건너뛰기
   INSTALL_AUTOHEAL=0    unhealthy 컨테이너 자동 재시작(systemd 타이머) 건너뛰기
+  INSTALL_AUDIT_RULES=0 auditd 룰(명령 실행·계정·sudoers·SSH 설정 변경 감사) 건너뛰기
+  AUDIT_EXEC_IGNORE_USERS='ci deploy'  명령 실행 기록에서 뺄 계정 (공백 구분)
   LOG_KEEP_REGEX='...'  컨테이너 로그 필터 (매칭되는 줄만 전송)
   LOG_DIRS=/log         파일 로그 수집 디렉터리 (콤마로 여러 개, --log-dir=/log 와 같음)
   LOG_FILE_EXT=log,out  파일 로그 확장자 (기본 log,out,txt)
@@ -151,7 +164,7 @@ HOST_SRC="${HOST_SRC:-$(dirname "$COMPOSE_SRC")/host}"
 
 # 소스 파일이 실제로 있는지 먼저 확인한다. 없는 채로 진행하면
 # 빈 디렉토리에 .env 만 만들어두고 "설치 완료" 라고 말하게 된다.
-for f in docker-compose.yml config.alloy alloy-start.sh docker-proxy.cfg config-files.alloy docker-compose.files.yml; do
+for f in docker-compose.yml config.alloy alloy-start.sh docker-proxy.cfg config-files.alloy docker-compose.files.yml mask.alloy; do
   if [ ! -f "$COMPOSE_SRC/$f" ]; then
     err "소스 파일 없음: $COMPOSE_SRC/$f"
     err "  이 스크립트는 compose/ 의 파일을 복사합니다. 저장소를 통째로 받아서 실행하세요."
@@ -309,6 +322,7 @@ install_files() {
 
   apply_file_logs "$d"
   apply_log_filter "$d"
+  apply_mask "$d"
   apply_rate_limit "$d"
 }
 
@@ -398,7 +412,7 @@ loki.source.file "logvol" {
 }
 
 loki.process "logvol" {
-  forward_to = [loki.write.loki.receiver]
+  forward_to = [loki.process.mask.receiver]
 
   // filename 라벨의 컨테이너 경로(/logsrc/…)를 호스트 경로로
   stage.regex {
@@ -512,6 +526,23 @@ FILTER
   ' "$d/config.alloy" > "$tmp" && mv "$tmp" "$d/config.alloy"
   rm -f "$blockfile"
 
+}
+
+# ─────────── 마스킹 블록 치환 (__MASK_BLOCK__) ───────────
+# compose/mask.alloy 를 config.alloy 와 config-files.alloy 의 __MASK_BLOCK__ 자리에 끼워 넣는다.
+# 규칙이 한 파일에만 있어야 두 컨테이너가 같은 규칙으로 가린다 — 이유는 mask.alloy 머리 주석.
+apply_mask() {
+  local d="$1" f
+  for f in "$d/config.alloy" "$d/config-files.alloy"; do
+    [ -f "$f" ] || continue
+    awk -v bf="$COMPOSE_SRC/mask.alloy" '
+      $0 == "__MASK_BLOCK__" {
+        while ((getline line < bf) > 0) print line
+        close(bf); next
+      }
+      { print }
+    ' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  done
 }
 
 # ─────────── 로그 전송량 상한 치환 (__LOG_RATE__ / __LOG_BURST__) ───────────
@@ -639,7 +670,99 @@ install_files "$BASE_DIR"
 write_env     "$BASE_DIR"
 log "설치 파일 준비 완료."
 
+# ─────────── auditd 룰 (host/zz-argos.rules) ───────────
+# 룰 내용은 host/zz-argos.rules 가 유일한 정답이다. 여기서는 토큰 세 개만 채운다.
+#   __AUDIT_TASK_FIX__    배포판 기본 룰에 `-a task,never` 가 있으면 `-d task,never` (없으면 빈 줄)
+#   __AUDIT_EXEC_RULES__  execve·execveat 룰(b64, x86_64 면 b32 도) + AUDIT_EXEC_IGNORE_USERS 의 `-F auid!=<uid>`
+#   __AUDIT_SSM_RULE__    ssm-user 가 있으면 uid 기준 execve 룰, 없으면 빈 줄
+# 적용은 augenrules --load (재부팅 없음). auditctl -R 은 첫 오류에서 멈추므로 적용 뒤 argos_ 룰이
+# 실제로 올라갔는지 세어 보고, 실패하면 이전 파일로 되돌린 뒤 다시 load 한다.
+# 커널 룰이 불변(-e 2)이면 바꿀 수 없다 — 안내만 하고 건너뛴다.
+install_audit_rules() {
+  if [ "$INSTALL_AUDIT_RULES" != "1" ]; then
+    log "INSTALL_AUDIT_RULES=0 → auditd 룰 설치 건너뜀"
+    return 0
+  fi
+  local src="$HOST_SRC/zz-argos.rules" dst="/etc/audit/rules.d/zz-argos.rules"
+  [ -f "$src" ] || { err "소스 파일 없음: $src"; return 1; }
+  if ! command -v auditctl >/dev/null 2>&1 || ! command -v augenrules >/dev/null 2>&1; then
+    err "auditctl/augenrules 없음 — audit 패키지를 설치한 뒤 다시 실행하세요"
+    return 1
+  fi
+  [ -d /etc/audit/rules.d ] || { err "/etc/audit/rules.d 없음"; return 1; }
+  if auditctl -s 2>/dev/null | grep -q '^enabled 2'; then
+    err "audit 룰이 불변(-e 2) 상태라 바꿀 수 없습니다 — 재부팅 후 다시 실행하세요"
+    return 1
+  fi
+  systemctl is-active auditd >/dev/null 2>&1 || systemctl enable --now auditd >/dev/null 2>&1 || true
+
+  local task_fix="" exec_rules="" ssm_rule="" filters="" u uid archs="b64"
+  # 배포판 기본 `-a task,never` (우리 파일은 제외하고 찾는다)
+  if grep -hE '^[[:space:]]*-a[[:space:]]+(task,never|never,task)([[:space:]]|$)' \
+       $(ls /etc/audit/rules.d/*.rules 2>/dev/null | grep -v '/zz-argos.rules$') 2>/dev/null | grep -q .; then
+    task_fix="-d task,never"
+  fi
+  for u in $AUDIT_EXEC_IGNORE_USERS; do
+    if uid=$(id -u "$u" 2>/dev/null); then
+      filters+=" -F auid!=$uid"
+    else
+      err "  AUDIT_EXEC_IGNORE_USERS: 계정 없음 '$u' — 건너뜀"
+    fi
+  done
+  # 32비트 호출 규약은 x86_64 에서만 받아들여진다(arm64 에서는 룰 등록이 실패해 전체 로드가 멈춘다)
+  [ "$(uname -m)" = "x86_64" ] && archs="b64 b32"
+  # execveat 도 같이 잡는다. 파일 없이 메모리에서 실행하는 기법(memfd_create + fexecve)은 execve 가 아니라
+  # execveat(fd, "", …, AT_EMPTY_PATH) 를 부른다 — execve 만 걸면 그 실행은 기록이 없다.
+  local a
+  for a in $archs; do
+    exec_rules+="-a always,exit -F arch=$a -S execve -S execveat -F auid>=1000 -F auid!=unset${filters} -k argos_exec"$'\n'
+  done
+  if uid=$(id -u ssm-user 2>/dev/null); then
+    for a in $archs; do
+      ssm_rule+="-a always,exit -F arch=$a -S execve -S execveat -F uid=${uid} -F auid=unset -k argos_exec"$'\n'
+    done
+  fi
+  exec_rules=${exec_rules%$'\n'}; ssm_rule=${ssm_rule%$'\n'}
+
+  local tmp="${dst}.tmp" line
+  : > "$tmp"
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      __AUDIT_TASK_FIX__)   printf '%s\n' "$task_fix" ;;
+      __AUDIT_EXEC_RULES__) printf '%s\n' "$exec_rules" ;;
+      __AUDIT_SSM_RULE__)   printf '%s\n' "$ssm_rule" ;;
+      *)                    printf '%s\n' "$line" ;;
+    esac
+  done < "$src" >> "$tmp"
+  # 주석(##)에는 토큰 이름이 설명으로 적혀 있으므로 주석을 뺀 줄만 검사한다
+  if grep -v '^[[:space:]]*#' "$tmp" | grep -q '__[A-Z_]*__'; then
+    err "auditd 룰에 치환되지 않은 토큰이 남았습니다: $tmp"
+    rm -f "$tmp"; return 1
+  fi
+
+  local bak=""
+  if [ -f "$dst" ]; then bak="${dst}.prev"; cp -p "$dst" "$bak"; fi
+  install -m 640 "$tmp" "$dst"; rm -f "$tmp"
+  local n=0
+  if augenrules --load >/dev/null 2>&1; then
+    n=$(auditctl -l 2>/dev/null | grep -c 'argos_' || true)
+  fi
+  if [ "$n" -gt 0 ]; then
+    rm -f "$bak"
+    log "auditd 룰 설치: $dst (argos_ 룰 ${n}개 활성, $(auditctl -s 2>/dev/null | grep -E '^backlog_limit' | tr -d '\n'))"
+    [ -n "$task_fix" ] && log "  배포판 기본 '-a task,never' 를 지웠습니다 — 이게 있으면 syscall 감사가 전부 꺼집니다."
+    [ -n "$filters" ]  && log "  명령 실행 기록 제외 계정: $AUDIT_EXEC_IGNORE_USERS"
+    log "  확인: sudo auditctl -l   |   journalctl _TRANSPORT=audit -n 5"
+  else
+    err "auditd 룰 적용 실패 — 이전 상태로 되돌립니다 (auditctl -R 은 첫 오류에서 멈춥니다)"
+    if [ -n "$bak" ]; then mv "$bak" "$dst"; else rm -f "$dst"; fi
+    augenrules --load >/dev/null 2>&1 || true
+    return 1
+  fi
+}
+
 install_cmd_audit || err "명령 감사 설치 실패 — 에이전트 기동은 계속합니다."
+install_audit_rules || err "auditd 룰 설치 실패 — 에이전트 기동은 계속합니다."
 install_autoheal  || err "자동 재시작 타이머 설치 실패 — 에이전트 기동은 계속합니다."
 
 if [ "$COMPOSE_UP" = "1" ]; then

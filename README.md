@@ -135,7 +135,10 @@ cd /opt/argos-agent && sudo docker compose up -d
 | 메트릭 | 컨테이너 CPU/MEM/NET | cAdvisor (Alloy 내장) |
 | 로그 | 컨테이너 stdout/stderr | Docker API (읽기 전용 프록시 경유) |
 | 로그 | systemd journal (SSH, sudo 등) | journald |
-| 감사 | 명령 실행 기록 | cmdaudit (PROMPT_COMMAND → journald) |
+| 감사 | 명령 실행 기록 (대화형 셸) | cmdaudit (PROMPT_COMMAND → journald) |
+| 감사 | 명령 실행·계정·sudoers·SSH 설정·cron 변경 (커널 수준) | auditd 룰 (`host/zz-argos.rules`) → journald |
+| 메트릭 | systemd 유닛 상태 (실패한 서비스·재시작 횟수) | node_exporter systemd 컬렉터 (dbus) |
+| 메트릭 | Alloy 자기 상태 (버린 줄 수·remote write 실패) | Alloy 내장 self exporter (일부 메트릭만) |
 | 로그 | 애플리케이션 로그 파일 (설치 옵션 `LOG_DIRS`, 기본 꺼짐) | loki.source.file (별도 컨테이너) |
 
 모든 시계열·로그에 `instance`(고유 식별자)와 `node`(사람이 읽는 이름) 라벨이 붙습니다.
@@ -150,6 +153,18 @@ cd /opt/argos-agent && sudo docker compose up -d
 | 컨테이너 로그 | 컨테이너마다 | 초당 100줄, 순간 1000줄 |
 | 애플리케이션 로그 파일 | 파일마다 (스택트레이스는 1건) | 초당 100줄, 순간 1000줄 |
 | journald | 노드 전체 | 초당 200줄, 순간 2000줄 (2배) |
+| journald 보안 로그 | — | **상한 없음** (아래) |
+
+**보안 로그는 상한을 거치지 않습니다.** journald 상한은 노드 전체가 하나를 같이 써서, execve 감사나 다른 서비스가
+상한을 넘기면 그 순간의 sshd 로그인·sudo 기록까지 같이 버려집니다. 그래서 journald 를 두 갈래로 나눕니다
+(`config.alloy` 의 `journal_security` / `journal_limit`).
+
+- 상한 없이 보냄: identifier 가 `sshd`·`sudo`·`su`·`cmdaudit`·계정·비밀번호 변경 명령인 줄, audit 의
+  `CONFIG_CHANGE`·`USER_*`·`CRED_*`·`ADD_*`·`DEL_*`·`ANOM_*`, `argos_exec` 를 뺀 `argos_*` 키 기록
+- 상한 적용: 나머지 전부 (execve 기록 포함)
+
+두 갈래 조건은 반드시 짝이 맞아야 합니다. 바꾸면 `tests/journal-route-test.sh` 로 모든 줄이 정확히 한 갈래로만
+가는지 확인합니다. 갈래를 나누며 생기는 버림은 `reason="route"` 로 세어지므로 드롭 집계에서 뺍니다.
 
 ```bash
 sudo LOG_RATE=200 LOG_BURST=2000 ./init agent 10.0.0.10 --up   # 값 조정
@@ -224,19 +239,120 @@ sudo LOG_DIRS=/log LOG_FILE_EXT=log,out ./init agent 10.0.0.10 --up    # 확장�
   약 10초 동안 쓰인 줄이 빠집니다(dind 실측: 1초마다 쓴 60줄 중 10줄 누락, 중복 0). 한 번뿐입니다.
 - 경로는 절대 경로, 영문·숫자·`. _ - /` 만 받습니다. 서로 겹치는 디렉터리(`/log` 와 `/log/tomcat`)는 거부합니다.
 
+## 보안 신호 — journald 라벨과 auditd
+
+### journald 라벨
+
+journald 로그에는 `job=systemd-journal`·`instance`·`node` 외에 아래 라벨이 붙습니다. 값의 가짓수가 작은
+필드만 골랐습니다(Loki 스트림 수 = 라벨 조합 수).
+
+| 라벨 | journald 필드 | 예 |
+|------|---------------|-----|
+| `unit` | `_SYSTEMD_UNIT` | `sshd.service`, `docker.service`. 로그인·컨테이너마다 번호가 붙는 `session-123.scope`·`user@1004.service`·`docker-<id>.scope` 는 번호를 지워 `session.scope`·`user@.service`·`docker.scope` 로 |
+| `identifier` | `SYSLOG_IDENTIFIER` | `sshd`, `sudo`, `cmdaudit`, `audit`, `kernel` |
+| `transport` | `_TRANSPORT` | `syslog`, `journal`, `kernel`, `audit`, `stdout` |
+| `priority` | `PRIORITY` | `0`(emerg) ~ `7`(debug) |
+| `audit_type` | `_AUDIT_TYPE_NAME` | `USER_LOGIN`, `SYSCALL`, `EXECVE` (auditd 기록에만) |
+
+그래서 `{identifier="sshd"}`, `{transport="kernel"}`, `{audit_type="EXECVE"}` 처럼 스트림으로 바로 고를 수
+있습니다. 본문 문자열로 거르던 기존 쿼리(`|= "Accepted "` 등)도 그대로 동작합니다.
+
+### 버리는 줄
+
+배스천 실측(2026-12-16)으로 journald 의 1/3 이 30초·1분 타이머의 시작·종료 알림이었습니다. 아래는 중앙에
+보내지 않습니다(노드의 journald 에는 남습니다). 버린 양은 `loki_process_dropped_lines_total` 로 봅니다.
+
+- `argos-autoheal`·`refresh-policy-routes@` 유닛의 Starting / Finished / Deactivated successfully
+- `ec2net` 의 1분 주기 IMDS 조회 4줄
+- `amazon-ssm-agent` 의 CredentialRefresher 안내
+- audit 의 `SERVICE_START`·`SERVICE_STOP`(auditd 룰에서도 제외)과 `PROCTITLE`(16진수 명령줄, EXECVE 와 중복)
+
+### 마스킹 — 비밀값·개인정보 (`compose/mask.alloy`)
+
+중앙 Grafana 는 ALB 뒤에 로그인만 있고 역할 분리가 없어, 로그인할 수 있는 사람은 Explore·대시보드·MCP 로
+Loki 의 모든 줄을 읽습니다. Loki 에는 조회 시점 마스킹이 없으므로 **저장되기 전, 노드에서** 가립니다.
+journald·컨테이너·파일 로그가 전부 마지막 단계 `loki.process "mask"` 를 지나며, 규칙은 `compose/mask.alloy`
+한 파일에만 있고 `init` 이 두 Alloy 설정의 토큰 자리에 끼워 넣습니다 (두 컨테이너가 같은 규칙을 쓰게 하려고).
+
+| 구분 | 가리는 것 | 남는 모습 |
+|------|-----------|-----------|
+| 비밀값 | `password=`·`secret=`·`token=`·`api_key=`·`access_key=` 류의 값 (`=`·`:`·JSON 모두), `--password`, `mysql -p…`, `curl -u user:pass`, `Authorization: Bearer/Basic`, 세션·CSRF 쿠키 값, JWT, AWS 액세스 키 ID | `password=***` |
+| 이메일 | 로컬 파트 (앞 2글자 제외). 도메인은 조사에 필요해 남긴다 | `ho***@naver.com` |
+| 휴대전화 | `01X-` 뒤 두 묶음 | `010-***-***` |
+| 주민등록번호 | 뒤 7자리 (생년월일은 남김, 월·일 범위 검사로 오탐 차단) | `900101-***` |
+| 카드번호 | 구분자가 있는 16자리의 가운데 8자리 | `4111-***-***-1111` |
+| audit EXECVE 16진수 인자 | 공백·따옴표·한글이 든 인자는 auditd 가 16진수로 적어 위 규칙이 못 알아본다 → 통째로 | `a3=***` |
+
+16진수 인자를 통째로 가리면 `bash -c '…'` 처럼 공백이 든 비대화형 명령의 인자는 EXECVE 에서 읽을 수 없습니다.
+대화형 명령은 `cmdaudit` 줄에 평문(마스킹 후)으로 남습니다.
+
+가리지 않는 것: **IP 주소**(SSH 무차별 대입·스캔 추적에 필요), 계정 이름, 학번처럼 형식이 정해지지 않은 숫자.
+패턴은 일부러 좁게 잡았습니다 — 모든 `-p` 를 가리면 `find -print` 가, 모든 `@` 를 가리면 systemd 의
+`user@1000.service` 가 망가집니다. 규칙을 바꾸면 `tests/mask-test.sh` 를 돌려 가려져야 할 것과
+가려지면 안 되는 것(유닛 이름·소수·epoch·sshd 줄)을 함께 확인합니다.
+
+### auditd 룰 (`INSTALL_AUDIT_RULES=1`, 기본 켬)
+
+`cmdaudit` 은 `PROMPT_COMMAND` 라 `unset` 으로 끌 수 있고, SSM 세션(`sh`)과 비대화형 세션은 아예 안 잡힙니다.
+auditd 는 커널이 기록하므로 사용자가 끌 수 없고 스크립트 안의 명령도 남습니다. `init` 이
+`host/zz-argos.rules` 를 `/etc/audit/rules.d/` 에 넣고 `augenrules --load` 로 적용합니다(재부팅 없음).
+
+| 키 | 무엇을 | 룰 |
+|----|--------|-----|
+| `argos_exec` | 로그인 사용자(auid ≥ 1000)의 모든 프로그램 실행. sudo 로 root 가 돼도 원래 사용자가 남는다. 파일 없이 메모리에서 실행(memfd + fexecve)하는 경우도 잡는다 | execve, execveat |
+| `argos_identity` | `/etc/passwd`·`shadow`·`group`·`gshadow` 변경 | -w |
+| `argos_sudoers` · `argos_pam` | `/etc/sudoers`·`sudoers.d`·`pam.d` 변경 | -w |
+| `argos_sshd` · `argos_sshkeys` | `sshd_config`·`/etc/ssh/authorized_keys/`·`/root/.ssh` 변경 | -w |
+| `argos_cron` · `argos_docker` | crontab·`cron.d`·`/etc/docker` 변경 | -w |
+| `argos_modules` | 커널 모듈 적재·제거 | init_module 등 |
+| `argos_auditconfig` | `/etc/audit` 변경 | -w |
+
+**설치 전에 꼭 알아둘 것.**
+
+- **AL2023 기본 룰 `-a task,never` 가 syscall 감사를 통째로 끕니다.** 커널이 새 프로세스에 audit
+  컨텍스트를 만들지 않아 execve 룰도 파일 감시도 한 번도 울리지 않습니다. `init` 이 `-d task,never` 로 지웁니다.
+  파일 이름이 `zz-` 로 시작하는 것도 이 때문입니다 — `augenrules` 는 파일을 이름순으로 잇기 때문에
+  배포판 기본 `audit.rules` 뒤에 와야 지울 수 있습니다.
+- **명령 하나에 audit 기록이 5~6건(SYSCALL·EXECVE·CWD·PATH) 생깁니다.** CI 배포 순간에는 journald
+  전송량 상한에 걸려 execve 기록 일부가 버려질 수 있습니다(보안 로그는 상한 밖이라 잘리지 않습니다).
+  `AUDIT_EXEC_IGNORE_USERS='계정'` 으로 계정을 뺄 수 있지만, **운영자와 CI 가 같은 계정(ec2-user)을 쓰면
+  운영자 명령도 같이 빠집니다.** CI 전용 계정이 있을 때만 쓰세요.
+- **커널 대기열을 8192 로 늘립니다(`-b 8192`).** AL2023 기본은 64 칸이라 명령이 몰리면 기록이 버려집니다
+  (`auditctl -s` 의 `lost`). 넘쳤을 때 동작(`-f`)은 배포판 기본 1(커널 로그만)을 그대로 둡니다.
+- **커널 CPU 가 조금 늡니다.** `-a task,never` 를 지우면 모든 syscall 이 룰을 한 번 훑습니다. 배스천 실측
+  system CPU 0.45% → 0.75%. syscall 횟수에 비례하므로 바쁜 노드는 한 대에 먼저 적용해 확인합니다.
+
+기록은 journald 가 커널 audit 소켓에서 직접 받습니다(`_TRANSPORT=audit`). 그래서 Alloy 에 마운트를
+추가하지 않았고, `/var/log/audit/audit.log` 는 노드 안 포렌식용으로 그대로 둡니다(그쪽은 ENRICHED 형식이라
+사용자 이름이 붙고, journald 쪽은 `auid=1004` 처럼 숫자입니다).
+
+```bash
+sudo auditctl -l                                  # 올라간 룰
+journalctl _TRANSPORT=audit -n 5                  # 최근 기록
+journalctl _TRANSPORT=audit _AUDIT_TYPE_NAME=EXECVE --since -1h   # 명령 실행만
+```
+
+끄려면 `INSTALL_AUDIT_RULES=0`. 이미 설치된 룰을 걷어내려면 `/etc/audit/rules.d/zz-argos.rules` 를 지우고
+`augenrules --load` 를 실행합니다(배포판 기본 `-a task,never` 가 되살아납니다).
+
 ## 프로젝트 구조
 
 ```
 ├── init                        # 노드 부트스트랩: ./init agent <IP>
+├── tests/
+│   ├── mask-test.sh            # 마스킹 규칙 검증 (실제 Alloy 로 샘플을 돌려 비교)
+│   └── journal-route-test.sh   # journald 보안·상한 두 갈래 조건 짝 검증
 ├── compose/                    # ★ 실제 배포되는 파일 (여기가 정답)
 │   ├── docker-compose.yml      # Alloy + docker-proxy
 │   ├── config.alloy            # Alloy 수집 설정
 │   ├── docker-proxy.cfg        # Docker API 읽기 전용 프록시 설정 (haproxy)
 │   ├── docker-compose.files.yml  # 파일 로그 컨테이너 (LOG_DIRS 지정 시 override 로 설치)
 │   ├── config-files.alloy      # 파일 로그 수집 설정 (LOG_DIRS 지정 시)
+│   ├── mask.alloy              # 비밀값·개인정보 마스킹 규칙 (init 이 두 Alloy 설정에 끼워 넣음)
 │   ├── alloy-start.sh          # Alloy 기동 래퍼 (파일 로그 첫 읽기 위치 기록)
 │   └── .env.example            # 환경변수 템플릿
 ├── host/                       # 호스트에 설치되는 파일
+│   ├── zz-argos.rules          # auditd 룰 → /etc/audit/rules.d (토큰 3개를 init 이 채움)
 │   ├── argos-autoheal          # unhealthy 컨테이너 재시작 스크립트 → /usr/local/sbin
 │   └── argos-autoheal.{service,timer}  # 30초 주기 systemd 타이머 → /etc/systemd/system
 └── README.md
