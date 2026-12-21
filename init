@@ -673,7 +673,7 @@ log "설치 파일 준비 완료."
 # ─────────── auditd 룰 (host/zz-argos.rules) ───────────
 # 룰 내용은 host/zz-argos.rules 가 유일한 정답이다. 여기서는 토큰 세 개만 채운다.
 #   __AUDIT_TASK_FIX__    배포판 기본 룰에 `-a task,never` 가 있으면 `-d task,never` (없으면 빈 줄)
-#   __AUDIT_EXEC_RULES__  execve 룰(b64, x86_64 면 b32 도) + AUDIT_EXEC_IGNORE_USERS 의 `-F auid!=<uid>`
+#   __AUDIT_EXEC_RULES__  execve·execveat 룰(b64, x86_64 면 b32 도) + AUDIT_EXEC_IGNORE_USERS 의 `-F auid!=<uid>`
 #   __AUDIT_SSM_RULE__    ssm-user 가 있으면 uid 기준 execve 룰, 없으면 빈 줄
 # 적용은 augenrules --load (재부팅 없음). auditctl -R 은 첫 오류에서 멈추므로 적용 뒤 argos_ 룰이
 # 실제로 올라갔는지 세어 보고, 실패하면 이전 파일로 되돌린 뒤 다시 load 한다.
@@ -711,13 +711,15 @@ install_audit_rules() {
   done
   # 32비트 호출 규약은 x86_64 에서만 받아들여진다(arm64 에서는 룰 등록이 실패해 전체 로드가 멈춘다)
   [ "$(uname -m)" = "x86_64" ] && archs="b64 b32"
+  # execveat 도 같이 잡는다. 파일 없이 메모리에서 실행하는 기법(memfd_create + fexecve)은 execve 가 아니라
+  # execveat(fd, "", …, AT_EMPTY_PATH) 를 부른다 — execve 만 걸면 그 실행은 기록이 없다.
   local a
   for a in $archs; do
-    exec_rules+="-a always,exit -F arch=$a -S execve -F auid>=1000 -F auid!=unset${filters} -k argos_exec"$'\n'
+    exec_rules+="-a always,exit -F arch=$a -S execve -S execveat -F auid>=1000 -F auid!=unset${filters} -k argos_exec"$'\n'
   done
   if uid=$(id -u ssm-user 2>/dev/null); then
     for a in $archs; do
-      ssm_rule+="-a always,exit -F arch=$a -S execve -F uid=${uid} -F auid=unset -k argos_exec"$'\n'
+      ssm_rule+="-a always,exit -F arch=$a -S execve -S execveat -F uid=${uid} -F auid=unset -k argos_exec"$'\n'
     done
   fi
   exec_rules=${exec_rules%$'\n'}; ssm_rule=${ssm_rule%$'\n'}
@@ -747,7 +749,7 @@ install_audit_rules() {
   fi
   if [ "$n" -gt 0 ]; then
     rm -f "$bak"
-    log "auditd 룰 설치: $dst (argos_ 룰 ${n}개 활성)"
+    log "auditd 룰 설치: $dst (argos_ 룰 ${n}개 활성, $(auditctl -s 2>/dev/null | grep -E '^backlog_limit' | tr -d '\n'))"
     [ -n "$task_fix" ] && log "  배포판 기본 '-a task,never' 를 지웠습니다 — 이게 있으면 syscall 감사가 전부 꺼집니다."
     [ -n "$filters" ]  && log "  명령 실행 기록 제외 계정: $AUDIT_EXEC_IGNORE_USERS"
     log "  확인: sudo auditctl -l   |   journalctl _TRANSPORT=audit -n 5"

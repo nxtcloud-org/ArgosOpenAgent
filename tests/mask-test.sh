@@ -30,9 +30,19 @@ ts=1765872000000 duration=0.0101234 user@ip-10-32-1-239	ts=1765872000000 duratio
 Accepted publickey for ec2-user from 10.32.1.239 port 50102 ssh2: ED25519 SHA256:abc	Accepted publickey for ec2-user from 10.32.1.239 port 50102 ssh2: ED25519 SHA256:abc
 pam_unix(sudo:session): session opened for user root(uid=0) by ec2-user(uid=1000)	pam_unix(sudo:session): session opened for user root(uid=0) by ec2-user(uid=1000)
 CASES
+# audit EXECVE 라벨이 붙은 줄 (16진수 인자 규칙은 audit_type="EXECVE" 에만 걸린다)
+cat > "$T/cases_execve.tsv" <<'CASES'
+argc=4 a0="mysql" a1="-u" a2="root" a3=***	argc=4 a0="mysql" a1="-u" a2="root" a3=2D706D792070617373
+argc=3 a0="bash" a1="-c" a2=*** 	argc=3 a0="bash" a1="-c" a2=6563686F2068656C6C6F 
+argc=2 a0="cat" a1_len=9000 a1[0]=*** a1[1]=***	argc=2 a0="cat" a1_len=9000 a1[0]=414243 a1[1]=444546
+argc=3 a0="ls" a1="-la" a2="/tmp"	argc=3 a0="ls" a1="-la" a2="/tmp"
+CASES
+# 라벨 없는 SYSCALL 꼴 줄 — 레지스터 값 a0=… 는 가리면 안 된다
+printf 'arch=c000003e syscall=59 success=yes a0=55d1c2e0 a1=7ffc12 a2=20 key="argos_exec"\tarch=c000003e syscall=59 success=yes a0=55d1c2e0 a1=7ffc12 a2=20 key="argos_exec"\n' >> "$T/cases.tsv"
 cut -f2 "$T/cases.tsv" > "$T/in.log"
+cut -f2 "$T/cases_execve.tsv" > "$T/in_execve.log"
 {
-  printf 'loki.source.file "t" {\n  targets = [{__path__ = "/t/in.log"}]\n  forward_to = [loki.process.mask.receiver]\n  tail_from_end = false\n}\n'
+  printf 'loki.source.file "t" {\n  targets = [{__path__ = "/t/in.log"}, {__path__ = "/t/in_execve.log", audit_type = "EXECVE"}]\n  forward_to = [loki.process.mask.receiver]\n  tail_from_end = false\n}\n'
   sed 's/forward_to = \[loki.write.loki.receiver\]/forward_to = [loki.echo.out.receiver]/' compose/mask.alloy
   printf 'loki.echo "out" {}\n'
 } > "$T/config.alloy"
@@ -40,5 +50,5 @@ docker run --rm -v "$T:/t" "$IMG" run --storage.path=/tmp/alloy /t/config.alloy 
 PID=$!; sleep 8; kill $PID 2>/dev/null; wait $PID 2>/dev/null || true
 # loki.echo 는 entry="…" 형태로 찍는다. 순서가 뒤섞일 수 있어 집합으로 비교한다.
 grep -o 'entry="[^"]*\(\\"[^"]*\)*"' "$T/out.txt" | sed -e 's/^entry="//' -e 's/"$//' -e 's/\\"/"/g' | sort > "$T/got.txt"
-cut -f1 "$T/cases.tsv" | sort > "$T/want.txt"
+cat <(cut -f1 "$T/cases.tsv") <(cut -f1 "$T/cases_execve.tsv") | sort > "$T/want.txt"
 if diff -u "$T/want.txt" "$T/got.txt"; then echo "mask-test OK ($(wc -l < "$T/want.txt") cases)"; else echo "mask-test FAILED"; exit 1; fi

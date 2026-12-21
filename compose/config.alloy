@@ -272,7 +272,8 @@ loki.source.journal "system" {
 // 소음 제거 → 비밀값 마스킹. 버린 양은 메트릭으로 남는다("메트릭 3" 의 loki_process_dropped_lines_total).
 // 여기서 버린 줄은 중앙에 가지 않을 뿐 노드의 journald 에는 그대로 있다(journalctl 로 볼 수 있다).
 loki.process "journal" {
-  forward_to = [loki.process.journal_limit.receiver]
+  // 두 갈래로 복사해 보낸다. 각 갈래가 자기 몫이 아닌 줄을 버린다(아래 "보안 로그는 상한 밖으로").
+  forward_to = [loki.process.journal_security.receiver, loki.process.journal_limit.receiver]
 
   // 소음 1) 30초·1분 타이머의 시작·종료 알림. 배스천 실측 하루 약 1만 줄로 journald 전체의 1/3 (2026-12-16).
   //   argos-autoheal(이 에이전트의 타이머), refresh-policy-routes@ens5(AL2023 ec2net)
@@ -302,12 +303,54 @@ loki.process "journal" {
   }
 }
 
+// ── 보안 로그는 상한 밖으로 ──
+// 상한(아래 journal_limit)은 노드 전체 journald 가 하나를 같이 쓴다. execve 감사는 명령 하나에 5~6줄이라
+// 배포 스크립트나 일부러 반복 실행한 명령으로 상한을 넘기면, 그 순간의 sshd 로그인·sudo 기록까지 같이 버려진다.
+// 감사를 늘린 것이 감사를 지우는 통로가 되지 않도록, 접속·권한·계정·감사설정 기록은 상한을 거치지 않게 한다.
+//   보안 갈래: 아래 identifier 와 audit 종류·키만 남긴다 → 상한 없이 마스킹으로
+//   나머지 갈래: 위와 정확히 반대 조건으로 그 줄들을 빼고 → 상한 → 마스킹으로
+// 두 갈래의 조건은 반드시 짝이 맞아야 한다(한쪽만 고치면 줄이 두 번 가거나 사라진다).
+// 갈래를 나누며 버린 줄은 reason="route" 로 세어진다 — 실제로 버려진 게 아니므로 드롭 집계에서 뺀다.
+//   identifier: sshd(로그인), sudo·su(권한 상승), cmdaudit(명령 감사), 계정·비밀번호 변경 명령
+//   audit 종류: CONFIG_CHANGE(감사 룰 변경), USER_*·CRED_*(PAM 인증·세션), ADD_/DEL_*(계정), ANOM_*(이상 징후)
+//   audit 키  : argos_exec 를 뺀 파일·모듈 감시 키(sudoers·sshd 설정·계정 파일 변경 등) — 건수가 적고 중요하다
+//   execve(argos_exec)는 양이 많아 나머지 갈래(상한 적용)로 간다.
+loki.process "journal_security" {
+  forward_to = [loki.process.mask.receiver]
+  stage.match {
+    selector            = "{job=\"systemd-journal\", transport!=\"audit\", identifier!~\"sshd|sudo|su|cmdaudit|useradd|usermod|userdel|groupadd|groupmod|groupdel|passwd|chpasswd|chage\"}"
+    action              = "drop"
+    drop_counter_reason = "route"
+  }
+  stage.match {
+    selector            = "{job=\"systemd-journal\", transport=\"audit\", audit_type!~\"CONFIG_CHANGE|USER_.*|CRED_.*|ADD_.*|DEL_.*|ANOM_.*\"} !~ \"key=\\\"argos_(identity|sudoers|pam|sshd|sshkeys|cron|docker|modules|auditconfig)\\\"\""
+    action              = "drop"
+    drop_counter_reason = "route"
+  }
+}
+
 // 전송량 상한 — 서비스가 재시작 루프에 빠져 journal 이 폭주하는 경우 대비.
 // 노드 전체가 한 스트림이라 컨테이너 상한의 2배를 준다. 평소 노드의 journal 은 초당 몇 줄이다.
 // auditd 의 execve 기록은 명령 하나에 5~6줄이라 배포 스크립트가 돌 때 순간적으로 여기 걸릴 수 있다.
 // 버린 양은 loki_process_dropped_lines_total{reason="rate_limit"} 로 본다.
+// 보안 로그(위 journal_security 가 맡는 줄)는 여기서 먼저 빼서 상한에 섞이지 않게 한다.
 loki.process "journal_limit" {
   forward_to = [loki.process.mask.receiver]
+  stage.match {
+    selector            = "{job=\"systemd-journal\", transport!=\"audit\", identifier=~\"sshd|sudo|su|cmdaudit|useradd|usermod|userdel|groupadd|groupmod|groupdel|passwd|chpasswd|chage\"}"
+    action              = "drop"
+    drop_counter_reason = "route"
+  }
+  stage.match {
+    selector            = "{job=\"systemd-journal\", transport=\"audit\", audit_type=~\"CONFIG_CHANGE|USER_.*|CRED_.*|ADD_.*|DEL_.*|ANOM_.*\"}"
+    action              = "drop"
+    drop_counter_reason = "route"
+  }
+  stage.match {
+    selector            = "{job=\"systemd-journal\", transport=\"audit\"} |~ \"key=\\\"argos_(identity|sudoers|pam|sshd|sshkeys|cron|docker|modules|auditconfig)\\\"\""
+    action              = "drop"
+    drop_counter_reason = "route"
+  }
   stage.limit {
     rate  = __LOG_RATE__ * 2
     burst = __LOG_BURST__ * 2
